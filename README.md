@@ -191,5 +191,48 @@ this action by commit SHA (the evolv2-apps Actions policy allows only that):
 ```
 
 Cross-org use requires this repository to be public (on the GitHub Team plan
-a private or internal action can only be used inside its own org). It holds
-no secrets; its workflows run on push to main and on manual dispatch only.
+a private or internal action can only be used inside its own org). Its
+workflows run on push to main and on manual dispatch only; no workflow runs
+on `pull_request_target` or with PR code and a secret. The only secrets are
+the ACR tokens of `scan-images`/`self-test` and, for `resign-digests`, the
+platform signing key and a re-sign ACR token.
+
+## resign-digests (workflow)
+
+Re-signs images that are already in the registry with the current platform
+cosign key, without rebuilding them. Made for the key rotation of 01-12-2026:
+the cluster accepts the previous key only until 15-12-2026, and a rebuild
+would give every running image a new digest, which the customer rollout and
+the release train treat as a new version.
+
+Run it from the Actions tab (or `gh workflow run resign-digests.yml --ref main
+-f digests="..."`) with the digests of what runs, one per line or
+space-separated, at most 50 per run:
+
+```
+evaplatform.azurecr.io/eva-server@sha256:<64 hex>
+evaplatform.azurecr.io/apps/zentro@sha256:<64 hex>
+```
+
+- Only `evaplatform.azurecr.io/<repo>@sha256:<digest>` is accepted. A tag,
+  another registry or more than 50 entries fails the run before anything is
+  signed. It runs only from `main`.
+- A digest is signed only if it already verifies with the previous or the
+  current platform key (`keys/cosign-platform-previous.pub`,
+  `keys/cosign-platform.pub`, copies of eva-server
+  `k8s/leafcloud/kyverno/cosign-previous.pub` and `cosign.pub`).
+- The SBOM attestation verified with the previous key is re-attested
+  unchanged (same CycloneDX predicate). Only when there is none is the SBOM
+  regenerated with the same Trivy pipeline as scan-sign. The job summary says
+  per image which one happened.
+- It writes only cosign signatures and attestations by digest (the
+  `sha256-<digest>.sig`/`.att` tags, as scan-sign). It never pushes, copies
+  or moves an image tag.
+- Afterwards every digest is verified with the current key (signature and
+  attestation); one failure fails the run.
+
+It needs the org secrets `COSIGN_PRIVATE_KEY`/`COSIGN_PASSWORD` (only in the
+signing step) and a repository secret pair `ACR_RESIGN_USERNAME`/
+`ACR_RESIGN_PASSWORD`: an ACR token with content write on the repositories to
+re-sign (the scan token is pull-only). Remove the previous key and this
+workflow when the transition ends.

@@ -1,0 +1,348 @@
+name: resign-digests
+
+# Re-sign EXISTING image digests with the current evolv2 platform cosign key,
+# and re-attest their SBOM with it. Made for the platform key rotation of
+# 01-12-2026: running images carry signatures and SBOM attestations made with
+# the previous key, which the cluster accepts only until 15-12-2026. A rebuild
+# would produce new digests that the customer rollout and the release train
+# treat as new versions; re-signing keeps the digest, so nothing is redeployed.
+#
+# What this workflow writes, and what it never writes:
+# - It only runs `cosign sign` and `cosign attest` BY DIGEST. Those add a
+#   signature and an attestation next to the image (the sha256-<digest>.sig
+#   and .att tags, classic format, exactly as scan-sign stores them).
+# - It never pushes or moves an image tag: no `docker push`, no `crane tag`,
+#   no `crane copy`, no `oras`, no tag in the input. The image manifests and
+#   their tags are untouched.
+# - It only signs a digest that already carries a valid evolv2 signature
+#   (previous or current platform key, verified below before any signing).
+#   It cannot be used to give an arbitrary image the platform key.
+#
+# Guarantees:
+# - workflow_dispatch only; nothing else triggers it, and it refuses to run
+#   from any ref but main.
+# - Every input must be evaplatform.azurecr.io/<repo>@sha256:<64 hex>. A tag,
+#   another registry or more than 50 digests fails the whole run before any
+#   key or registry credential is used.
+# - The signing key is only in the env of the signing step.
+# - After signing, every digest is verified with the CURRENT public key
+#   (signature and SBOM attestation); one failure fails the run.
+#
+# Public keys (keys/): cosign-platform.pub is the key set on 01-12-2026,
+# cosign-platform-previous.pub the one before (04-10-2026 to 01-12-2026).
+# Both are copies of eva-server k8s/leafcloud/kyverno/cosign.pub and
+# cosign-previous.pub. Remove the previous key and this workflow's use of it
+# together with the cluster's transition attestor (target 15-12-2026).
+
+on:
+  workflow_dispatch:
+    inputs:
+      digests:
+        description: >-
+          evaplatform.azurecr.io/<repo>@sha256:<digest>, one per line or
+          space-separated, at most 50. Digests only, no tags.
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: resign-digests
+  cancel-in-progress: false
+
+jobs:
+  resign:
+    # hosted: public repo (no own runner in a public repository; hosted
+    # minutes are free for public repositories).
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Per-digest state ($RUNNER_TEMP/resign-work/<n>/): ref, trust, action,
+      # annotations, sbom.cdx.json, source, signed, attested.
+      WORK_DIR: resign-work
+      MAX_DIGESTS: "50"
+    steps:
+      # No secret, no network: a bad input stops the run here.
+      - name: Validate input
+        env:
+          DIGESTS: ${{ inputs.digests }}
+          REF_NAME: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/$WORK_DIR"
+          if [ "$REF_NAME" != "refs/heads/main" ]; then
+            echo "::error::resign-digests only runs from main (got ${REF_NAME})"
+            exit 1
+          fi
+          re='^evaplatform\.azurecr\.io/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$'
+          mkdir -p "$WORK"
+          : > "$WORK/refs.txt"
+          bad=0
+          # Word splitting on whitespace only; no globbing of the input.
+          set -f
+          for ref in $DIGESTS; do
+            if [[ ! "$ref" =~ $re ]]; then
+              echo "::error::not an evaplatform.azurecr.io digest reference: '${ref}'"
+              bad=1
+              continue
+            fi
+            grep -qxF "$ref" "$WORK/refs.txt" || echo "$ref" >> "$WORK/refs.txt"
+          done
+          set +f
+          n=$(wc -l < "$WORK/refs.txt")
+          if [ "$bad" -ne 0 ]; then
+            echo "::error::input refused; nothing was signed"
+            exit 1
+          fi
+          if [ "$n" -eq 0 ]; then
+            echo "::error::no digests given"
+            exit 1
+          fi
+          if [ "$n" -gt "$MAX_DIGESTS" ]; then
+            echo "::error::${n} digests given, at most ${MAX_DIGESTS} per run"
+            exit 1
+          fi
+          echo "::notice::${n} digest(s) to re-sign"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Same versions and sha256 sums as scan-sign's `pins` step. Through the
+      # release asset API (gh), as self-test does: the download link answered
+      # 504 for 20 hours on 08/09-11-2026 while the API served the same bytes.
+      - name: cosign and trivy (pinned)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TRIVY=0.75.0
+          TRIVY_SHA256=c6e65abddb348e25f10549df887045629cf28cc72453cd1c63acb717316b3f3f
+          COSIGN=3.1.3
+          COSIGN_SHA256=4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
+          dl="$RUNNER_TEMP/resign-dl"; bin="$RUNNER_TEMP/resign-bin"
+          mkdir -p "$dl" "$bin"; cd "$dl"
+          gh release download "v${COSIGN}" --repo sigstore/cosign --pattern cosign-linux-amd64
+          gh release download "v${TRIVY}" --repo aquasecurity/trivy --pattern "trivy_${TRIVY}_Linux-64bit.tar.gz"
+          echo "${COSIGN_SHA256}  cosign-linux-amd64" | sha256sum -c -
+          echo "${TRIVY_SHA256}  trivy_${TRIVY}_Linux-64bit.tar.gz" | sha256sum -c -
+          install -m 0755 cosign-linux-amd64 "$bin/cosign"
+          tar -xzf "trivy_${TRIVY}_Linux-64bit.tar.gz" -C "$bin" trivy
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # Signing writes the .sig/.att tags, so this needs an ACR token with
+      # content write on the repositories it re-signs (the scan token is
+      # pull-only). Docker's credentials are what cosign and trivy read.
+      - name: Log in to the registry with the re-sign token
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_RESIGN_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_RESIGN_PASSWORD }}
+        run: |
+          if [ -z "$ACR_USERNAME" ] || [ -z "$ACR_PASSWORD" ]; then
+            echo "::error::ACR_RESIGN_USERNAME / ACR_RESIGN_PASSWORD are not set for this repository."
+            exit 1
+          fi
+          printf '%s' "$ACR_PASSWORD" | docker login evaplatform.azurecr.io -u "$ACR_USERNAME" --password-stdin
+
+      # Everything that decides WHAT gets signed happens here, before the key
+      # is in any env. Per digest:
+      # - trust: it must verify with the previous or the current platform key;
+      #   otherwise the run stops and nothing is signed.
+      # - done already: current-key signature AND SBOM attestation verify.
+      # - SBOM: the existing attestation, verified with the previous key, is
+      #   re-attested unchanged; only without one is it regenerated with the
+      #   same trivy pipeline as scan-sign.
+      # - annotations: repo/commit of the verified previous signature are
+      #   carried over, plus the run that re-signed it.
+      - name: Check each digest and collect its SBOM
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/$WORK_DIR"
+          prev="$GITHUB_WORKSPACE/keys/cosign-platform-previous.pub"
+          curr="$GITHUB_WORKSPACE/keys/cosign-platform.pub"
+          # cosign reads the registry; transient 5xx get two more tries.
+          try() { local a; for a in 1 2 3; do "$@" && return 0; [ "$a" -lt 3 ] && sleep $((a * 10)); done; return 1; }
+          i=0; failed=0
+          # fd 3, so no tool in the loop can swallow the list on stdin.
+          while IFS= read -r ref <&3; do
+            i=$((i + 1)); d="$WORK/$i"; mkdir -p "$d"
+            echo "$ref" > "$d/ref"
+            echo "::group::${ref}"
+            trust=""
+            if try cosign verify --key "$prev" --insecure-ignore-tlog=true "$ref" > "$d/prev-sig.json" 2>/dev/null; then
+              trust="previous"
+            fi
+            curr_sig=false; curr_att=false
+            if cosign verify --key "$curr" --insecure-ignore-tlog=true "$ref" > "$d/curr-sig.json" 2>/dev/null; then
+              curr_sig=true; [ -n "$trust" ] || trust="current"
+            fi
+            if [ -z "$trust" ]; then
+              echo "::error::${ref} has no valid signature with the previous or the current platform key; refusing to sign it"
+              failed=1; echo "::endgroup::"; continue
+            fi
+            echo "$trust" > "$d/trust"
+            if cosign verify-attestation --key "$curr" --insecure-ignore-tlog=true --type cyclonedx \
+                 "$ref" > /dev/null 2>&1; then
+              curr_att=true
+            fi
+            if $curr_sig && $curr_att; then
+              echo "already" > "$d/action"
+              echo "::notice::${ref} is already signed and attested with the current key; skipped"
+              echo "::endgroup::"; continue
+            fi
+            echo "sign" > "$d/action"
+
+            # Annotations from the verified signature (whitelisted keys, safe values).
+            python3 - "$d/prev-sig.json" "$d/curr-sig.json" "$RUN_ID" > "$d/annotations" <<'PY'
+          import json, re, sys
+          ann = {}
+          for path in sys.argv[1:3]:
+              try:
+                  sigs = json.load(open(path, encoding="utf-8"))
+              except Exception:
+                  continue
+              for s in sigs or []:
+                  for k, v in ((s.get("optional") or {}).items()):
+                      if k in ("repo", "commit") and isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", v):
+                          ann.setdefault(k, v)
+              if ann:
+                  break
+          ann["resigned-by"] = f"evolv2/ci-actions/resign-digests/{sys.argv[3]}"
+          for k, v in ann.items():
+              print(f"{k}={v}")
+          PY
+
+            # The SBOM: re-attest the verified existing predicate, else regenerate.
+            src=""
+            if [ "$trust" = "previous" ] && try cosign verify-attestation --key "$prev" --insecure-ignore-tlog=true \
+                 --type cyclonedx --output-file "$d/att.jsonl" "$ref" > /dev/null 2>&1; then
+              if python3 - "$d/att.jsonl" "${ref##*sha256:}" "$d/sbom.cdx.json" <<'PY'
+          import base64, json, sys
+          att, digest, out = sys.argv[1], sys.argv[2], sys.argv[3]
+          for line in open(att, encoding="utf-8"):
+              line = line.strip()
+              if not line:
+                  continue
+              st = json.loads(base64.b64decode(json.loads(line)["payload"]))
+              if "cyclonedx" not in st.get("predicateType", ""):
+                  continue
+              if not any((s.get("digest") or {}).get("sha256") == digest for s in st.get("subject") or []):
+                  continue
+              pred = st["predicate"]
+              # older cosign wrapped the predicate as {"Data": ..., "Timestamp": ...}
+              if isinstance(pred, dict) and "Data" in pred and "bomFormat" not in pred:
+                  pred = pred["Data"]
+              if isinstance(pred, str):
+                  pred = json.loads(pred)
+              if isinstance(pred, dict) and pred.get("bomFormat") == "CycloneDX":
+                  json.dump(pred, open(out, "w", encoding="utf-8"))
+                  print(f"existing SBOM: {len(pred.get('components') or [])} components")
+                  sys.exit(0)
+          sys.exit(1)
+          PY
+              then
+                src="re-attested"
+              fi
+            fi
+            if [ -z "$src" ]; then
+              # Same scan and conversion as scan-sign (report -> CycloneDX).
+              report="$d/trivy.json"
+              ok=false
+              for attempt in 1 2 3; do
+                if trivy image --image-src remote --quiet --timeout 30m --ignore-unfixed --severity HIGH,CRITICAL \
+                     --list-all-pkgs --format json --output "$report" "$ref" && [ -s "$report" ]; then
+                  ok=true; break
+                fi
+                [ "$attempt" -lt 3 ] && sleep $((attempt * 20))
+              done
+              if $ok && trivy convert --format cyclonedx --output "$d/sbom.cdx.json" "$report"; then
+                src="regenerated"
+                echo "::warning::${ref} had no verifiable SBOM attestation; regenerated with trivy"
+              else
+                echo "::error::${ref}: no existing SBOM attestation and trivy could not regenerate one"
+                failed=1
+              fi
+            fi
+            [ -n "$src" ] && echo "$src" > "$d/source"
+            echo "::endgroup::"
+          done 3< "$WORK/refs.txt"
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::one or more digests failed the checks; nothing was signed"
+            exit 1
+          fi
+
+      # The only step that holds the signing key. Same flags as scan-sign:
+      # key-based, no transparency log, classic .sig/.att tag format.
+      - name: Sign and attest by digest
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/$WORK_DIR"
+          if [ -z "$COSIGN_PRIVATE_KEY" ]; then
+            echo "::error::COSIGN_PRIVATE_KEY is not available to this repository."
+            exit 1
+          fi
+          for d in "$WORK"/[0-9]*; do
+            [ "$(cat "$d/action")" = "sign" ] || continue
+            ref=$(cat "$d/ref")
+            ann=()
+            while IFS= read -r a; do [ -n "$a" ] && ann+=(-a "$a"); done < "$d/annotations"
+            for attempt in 1 2 3; do
+              if cosign sign --yes --key env://COSIGN_PRIVATE_KEY \
+                  --use-signing-config=false --tlog-upload=false \
+                  --new-bundle-format=false "${ann[@]}" "$ref"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then echo "::error::cosign sign failed 3 times for ${ref}"; exit 1; fi
+              sleep $((attempt * 15))
+            done
+            echo "signed" > "$d/signed"
+            for attempt in 1 2 3; do
+              if cosign attest --yes --key env://COSIGN_PRIVATE_KEY --type cyclonedx --predicate "$d/sbom.cdx.json" \
+                  --use-signing-config=false --tlog-upload=false --new-bundle-format=false "$ref"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then echo "::error::cosign attest failed 3 times for ${ref}"; exit 1; fi
+              sleep $((attempt * 15))
+            done
+            echo "attested" > "$d/attested"
+            echo "::notice::re-signed ${ref}"
+          done
+
+      - name: Verify with the current key
+        if: always()
+        run: |
+          set -uo pipefail
+          WORK="$RUNNER_TEMP/$WORK_DIR"
+          curr="$GITHUB_WORKSPACE/keys/cosign-platform.pub"
+          {
+            echo "### resign-digests"
+            echo "| image | trust before | signed | SBOM attestation | verify (current key) |"
+            echo "| --- | --- | --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          [ -f "$WORK/refs.txt" ] || exit 1
+          for d in "$WORK"/[0-9]*; do
+            [ -d "$d" ] || continue
+            ref=$(cat "$d/ref")
+            trust=$(cat "$d/trust" 2>/dev/null || echo "none")
+            action=$(cat "$d/action" 2>/dev/null || echo "-")
+            if [ "$action" = "already" ]; then signed="already"; src="already"; else
+              signed=$([ -f "$d/signed" ] && echo yes || echo no)
+              src=$(cat "$d/source" 2>/dev/null || echo "-")
+              [ -f "$d/attested" ] || src="${src} (not written)"
+            fi
+            v="ok"
+            if ! cosign verify --key "$curr" --insecure-ignore-tlog=true "$ref" > /dev/null 2>&1; then
+              v="signature FAILED"
+            elif ! cosign verify-attestation --key "$curr" --insecure-ignore-tlog=true --type cyclonedx "$ref" > /dev/null 2>&1; then
+              v="attestation FAILED"
+            fi
+            [ "$v" = "ok" ] || { failed=1; echo "::error::${ref}: ${v}"; }
+            echo "| \`${ref#evaplatform.azurecr.io/}\` | ${trust} | ${signed} | ${src} | ${v} |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
