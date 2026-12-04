@@ -32,9 +32,11 @@ inputs:
   wait-seconds:
     description: >-
       How long to wait for the daemon. It is scaled from 0 when the build
-      runner pod appears, which can mean a new node (~4 minutes from zero); by
-      the time a job reaches its build step it is usually up.
-    default: "300"
+      runner pod appears, which can mean a new node (~5-8 minutes from zero,
+      measured on releases 10.20.1/10.20.2 on 04-12-2026, where 300 s was too
+      short). Giving up builds on dind without cache, 20-35 minutes slower, so
+      waiting longer is cheaper.
+    default: "900"
 
 outputs:
   builder:
