@@ -27,10 +27,36 @@ inputs:
       manifest digest the registry stores for the tag.
     default: acr
   cosign-key:
-    description: cosign private key (secrets.COSIGN_PRIVATE_KEY). Empty = scan only.
+    description: >-
+      cosign private key (secrets.COSIGN_PRIVATE_KEY). Required unless
+      `sign: "false"`: an empty key FAILS the step. Until 07-12-2026 an empty
+      key meant "scan only" without a word, and two repos missing from the
+      org secret's repository selection shipped unsigned images to customer
+      environments with a green build (INC-01619, INC-02018).
     default: ""
   cosign-password:
     description: password of the cosign key (secrets.COSIGN_PASSWORD)
+    default: ""
+  sign:
+    description: >-
+      "true" (default): sign, and fail when that is not possible. "false":
+      scan only, for a build that must never reach an environment; needs
+      `sign-skip-reason`, and puts a warning with that reason in the job
+      summary. Output `signed` is then "false": a workflow must not publish
+      or deploy an image from such a run.
+    default: "true"
+  sign-skip-reason:
+    description: >-
+      Why this run does not sign (required with `sign: "false"`).
+    default: ""
+  verify-key:
+    description: >-
+      Public key the signature is verified against right after signing, so a
+      signature made with the wrong key fails here and not at admission. Empty
+      (default) = the evolv2 platform key next to this action
+      (cosign-platform.pub, a copy of eva-server
+      k8s/leafcloud/kyverno/cosign.pub). Another key (the apps key, a test
+      key): a path to its PEM file.
     default: ""
   fail-on:
     description: Trivy severities that fail the build when a fix exists
@@ -49,10 +75,52 @@ outputs:
   ref:
     description: image@digest
     value: ${{ steps.digest.outputs.ref }}
+  signed:
+    description: >-
+      "true" when the image was signed and the signature verified against
+      verify-key; "false" for a scan-only run (`sign: "false"`).
+    value: ${{ steps.preflight.outputs.signed }}
 
 runs:
   using: composite
   steps:
+    # Before anything else: a run that is meant to sign but cannot must fail,
+    # not end green with the sign step skipped.
+    - id: preflight
+      shell: bash
+      env:
+        SIGN: ${{ inputs.sign }}
+        HAS_KEY: ${{ inputs.cosign-key != '' }}
+        REASON: ${{ inputs.sign-skip-reason }}
+        IMAGE: ${{ inputs.image }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        set -euo pipefail
+        case "$SIGN" in
+          true)
+            if [ "$HAS_KEY" != "true" ]; then
+              echo "::error::cosign-key is empty: ${IMAGE}:${TAG} would stay unsigned. Is this repository in the repository selection of the org secrets COSIGN_PRIVATE_KEY and COSIGN_PASSWORD? Do not deploy this image."
+              exit 1
+            fi
+            echo "signed=true" >> "$GITHUB_OUTPUT" ;;
+          false)
+            if [ -z "${REASON// }" ]; then
+              echo "::error::sign: \"false\" needs sign-skip-reason"
+              exit 1
+            fi
+            echo "::warning::${IMAGE}:${TAG} is NOT signed (sign: false): ${REASON}. It must not be deployed."
+            {
+              echo "### Not signed: ${IMAGE}:${TAG}"
+              echo "Reason: ${REASON}"
+              echo
+              echo "This image has no signature and must not reach any environment."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "signed=false" >> "$GITHUB_OUTPUT" ;;
+          *)
+            echo "::error::sign must be \"true\" or \"false\" (got '${SIGN}')"
+            exit 1 ;;
+        esac
+
     # The digest ACR indexes, not the one buildx prints: the two differ for
     # buildx pushes, and pinning on the buildx one gave ImagePullBackOff
     # (eva-server build-backup-image.yml). Sign and scan exactly what runs.
@@ -253,6 +321,22 @@ runs:
           fi
           echo "::warning::${REF} has fixable ${FAIL_ON} vulnerabilities; not enforced yet (enforce: false)"
         fi
+        # A report that lists no package at all scanned nothing (no OS or
+        # language packages found): "no findings" would then mean nothing.
+        packages="$(python3 - "$report" <<'PY'
+        import json, sys
+        data = json.load(open(sys.argv[1], encoding="utf-8"))
+        print(sum(len(r.get("Packages") or []) for r in data.get("Results") or []))
+        PY
+        )"
+        if [ "${packages:-0}" -eq 0 ]; then
+          if [ "$ENFORCE" = "true" ]; then
+            echo "::error::trivy found no packages in ${REF}: the scan checked nothing, so it cannot clear the image"
+            exit 1
+          fi
+          echo "::warning::trivy found no packages in ${REF}: the scan checked nothing; not enforced yet (enforce: false)"
+        fi
+        echo "::notice::trivy scanned ${packages} packages in ${REF}"
 
     # Signed by digest, without the public transparency log: the registry is
     # private, and a public log would list our repositories and digests.
@@ -262,14 +346,16 @@ runs:
     # days -- the image would lose its signature without a trace. The
     # self-test checks the tag exists.
     - id: sign
-      if: inputs.cosign-key != ''
+      if: inputs.sign != 'false'
       shell: bash
       env:
+        IMAGE: ${{ inputs.image }}
         REF: ${{ steps.digest.outputs.ref }}
         COSIGN_PRIVATE_KEY: ${{ inputs.cosign-key }}
         COSIGN_PASSWORD: ${{ inputs.cosign-password }}
         GIT_SHA: ${{ github.sha }}
         GIT_REPO: ${{ github.repository }}
+        VERIFY_KEY: ${{ inputs.verify-key != '' && inputs.verify-key || format('{0}/cosign-platform.pub', github.action_path) }}
       run: |
         set -euo pipefail
         # Signing writes a tag to the registry; a 504 there failed the build on
@@ -286,7 +372,28 @@ runs:
           echo "::warning::cosign sign attempt ${attempt} failed; retrying"
           sleep $((attempt * 15))
         done
-        echo "::notice::signed ${REF}"
+        # Read back what admission will check: the signature verifies against
+        # the expected public key (a signature made with another key, such as
+        # the 01-12-2026 key that nobody holds, fails here), and it is stored
+        # as the sha256-<digest>.sig TAG that acr-retention keeps.
+        [ -s "$VERIFY_KEY" ] || { echo "::error::verify-key ${VERIFY_KEY} not found"; exit 1; }
+        verified=false
+        for attempt in 1 2 3; do
+          if cosign verify --key "$VERIFY_KEY" --insecure-ignore-tlog=true "$REF" > /dev/null; then
+            verified=true; break
+          fi
+          if [ "$attempt" -lt 3 ]; then sleep $((attempt * 10)); fi
+        done
+        if [ "$verified" != "true" ]; then
+          echo "::error::the signature of ${REF} does not verify against ${VERIFY_KEY##*/}: signed with another key? Do not deploy this image."
+          exit 1
+        fi
+        sigtag="sha256-${REF##*sha256:}.sig"
+        if ! docker buildx imagetools inspect "${IMAGE}:${sigtag}" > /dev/null 2>&1; then
+          echo "::error::the signature of ${REF} is not stored as tag ${sigtag}"
+          exit 1
+        fi
+        echo "::notice::signed ${REF}; verified against ${VERIFY_KEY##*/}, stored as ${sigtag}"
 
     # The SBOM of this digest as an in-toto attestation, signed with the same
     # key (`sha256-<digest>.att` TAG next to the .sig, classic format for the
@@ -296,7 +403,7 @@ runs:
     # scan's report (no second scan). A failure here warns and does not fail
     # the build: the image is scanned and signed; only the re-check misses it.
     - id: attest
-      if: inputs.cosign-key != ''
+      if: inputs.sign != 'false'
       shell: bash
       env:
         REF: ${{ steps.digest.outputs.ref }}

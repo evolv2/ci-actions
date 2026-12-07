@@ -3,7 +3,9 @@ name: self-test
 # Proves scan-sign end to end on a real runner against the real registry:
 # a tiny image is pushed, scanned, signed with a key that exists only in this
 # run, verified with its public key, and an unsigned image is shown to fail
-# verification. The test repository is removed afterwards.
+# verification. It also proves scan-sign fails closed: no key, a signature
+# that does not verify against verify-key, and sign "false" without a reason
+# each fail the action. The test repository is removed afterwards.
 #
 # This repository is public, so it holds no Azure identity: it logs in with an
 # ACR token that can only touch apps/ci-actions-selftest (scope map
@@ -69,6 +71,11 @@ jobs:
             echo 'key<<EOF'; cat selftest.key; echo 'EOF'
           } >> "$GITHUB_OUTPUT"
           cp selftest.pub "$RUNNER_TEMP/selftest.pub"
+          # A second public key, whose private half signs nothing here: a
+          # verify against it must fail (signature made with another key).
+          COSIGN_PASSWORD="$(openssl rand -hex 24)" ./cosign-linux-amd64 generate-key-pair --output-key-prefix other >/dev/null
+          cp other.pub "$RUNNER_TEMP/other.pub"
+          rm -f other.key
 
       # digest-source registry: no az here. That both sources resolve the same
       # digest was proven while this repository still had az (run on the
@@ -82,6 +89,66 @@ jobs:
           digest-source: registry
           cosign-key: ${{ steps.key.outputs.key }}
           cosign-password: ${{ steps.key.outputs.password }}
+          verify-key: ${{ runner.temp }}/selftest.pub
+
+      # Fail closed (INC-02018): each of these must FAIL the action.
+      - id: nokey
+        name: "Must fail: no cosign-key"
+        continue-on-error: true
+        uses: ./scan-sign
+        with:
+          image: ${{ env.IMAGE }}
+          tag: ${{ env.TAG }}
+          digest-source: registry
+
+      - id: wrongkey
+        name: "Must fail: signature does not verify against verify-key"
+        continue-on-error: true
+        uses: ./scan-sign
+        with:
+          image: ${{ env.IMAGE }}
+          tag: ${{ env.TAG }}
+          digest-source: registry
+          cosign-key: ${{ steps.key.outputs.key }}
+          cosign-password: ${{ steps.key.outputs.password }}
+          verify-key: ${{ runner.temp }}/other.pub
+
+      - id: noreason
+        name: "Must fail: sign false without a reason"
+        continue-on-error: true
+        uses: ./scan-sign
+        with:
+          image: ${{ env.IMAGE }}
+          tag: ${{ env.TAG }}
+          digest-source: registry
+          sign: "false"
+
+      - id: scanonly
+        name: "Scan only, with a reason"
+        uses: ./scan-sign
+        with:
+          image: ${{ env.IMAGE }}
+          tag: ${{ env.TAG }}
+          digest-source: registry
+          sign: "false"
+          sign-skip-reason: self-test of the scan-only path
+
+      - name: The fail-closed cases failed, the others did not
+        env:
+          SIGNED: ${{ steps.scansign.outputs.signed }}
+          NOKEY: ${{ steps.nokey.outcome }}
+          WRONGKEY: ${{ steps.wrongkey.outcome }}
+          NOREASON: ${{ steps.noreason.outcome }}
+          SCANONLY_SIGNED: ${{ steps.scanonly.outputs.signed }}
+        run: |
+          set -euo pipefail
+          echo "signed=$SIGNED nokey=$NOKEY wrongkey=$WRONGKEY noreason=$NOREASON scanonly.signed=$SCANONLY_SIGNED"
+          [ "$SIGNED" = "true" ] || { echo "::error::signed run did not report signed=true"; exit 1; }
+          [ "$NOKEY" = "failure" ] || { echo "::error::an empty cosign-key did not fail"; exit 1; }
+          [ "$WRONGKEY" = "failure" ] || { echo "::error::a signature that does not match verify-key did not fail"; exit 1; }
+          [ "$NOREASON" = "failure" ] || { echo "::error::sign false without a reason did not fail"; exit 1; }
+          [ "$SCANONLY_SIGNED" = "false" ] || { echo "::error::scan-only run did not report signed=false"; exit 1; }
+          echo "::notice::fail-closed cases hold"
 
       - name: Verify the signature, and that an unsigned image fails
         env:

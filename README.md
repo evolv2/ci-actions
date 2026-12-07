@@ -170,7 +170,29 @@ signs the digest with cosign without the public transparency log. The cluster
 admits only images signed with the evolv2 key (Kyverno policy in eva-server,
 `k8s/leafcloud/kyverno/`).
 
-`self-test.yml` proves it end to end on every push to main.
+**It fails closed** (since 07-12-2026, INC-02018). Before, an empty
+`cosign-key` meant "scan only" without a word: support-intake and
+efficientiescan were missing from the repository selection of the org secrets
+`COSIGN_PRIVATE_KEY`/`COSIGN_PASSWORD`, so the sign step was skipped and their
+unsigned images reached customer environments with a green build. Now:
+
+- an empty `cosign-key` fails the step, before the scan;
+- right after signing, the signature is verified against `verify-key` (default
+  `scan-sign/cosign-platform.pub`, a copy of eva-server
+  `k8s/leafcloud/kyverno/cosign.pub`), and the `sha256-<digest>.sig` tag must
+  exist; a signature with another key fails here, not at admission;
+- a Trivy report that lists no packages fails (with `enforce: "true"`): such
+  a scan checked nothing;
+- scan only is still possible, but explicit: `sign: "false"` with
+  `sign-skip-reason`. It warns in the job summary, and output `signed` is
+  `"false"`; a workflow must not publish or deploy from such a run.
+
+**When the platform key rotates**, replace `scan-sign/cosign-platform.pub`
+together with eva-server's `cosign.pub`, and bump the pin in the repos that
+sign; otherwise every build fails at the verify step (fail closed, on purpose).
+
+`self-test.yml` proves it end to end on every push to main, including the
+fail-closed cases.
 
 ### From evolv2-apps (customer apps)
 
@@ -188,7 +210,11 @@ this action by commit SHA (the evolv2-apps Actions policy allows only that):
     digest-source: registry
     cosign-key: ${{ secrets.APPS_COSIGN_PRIVATE_KEY }}
     cosign-password: ${{ secrets.APPS_COSIGN_PASSWORD }}
+    verify-key: <path to the apps public key>   # not the platform key
 ```
+
+They sign with the apps key, so they must pass the apps public key as
+`verify-key`; with the default (the platform key) the verify step fails.
 
 Cross-org use requires this repository to be public (on the GitHub Team plan
 a private or internal action can only be used inside its own org). It holds
