@@ -21,6 +21,13 @@ on:
 permissions:
   contents: read
 
+# One run at a time: every run uses the same test repository and deletes it at
+# the end. Two merges 13 seconds apart (11-12-2026) let the first run's cleanup
+# remove the blobs the second was still pushing ("blob unknown to registry").
+concurrency:
+  group: self-test
+  cancel-in-progress: false
+
 jobs:
   self-test:
     # hosted: public repo (no own runner in a public repository; hosted
