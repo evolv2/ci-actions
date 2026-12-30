@@ -1,0 +1,115 @@
+name: Deliver an app to a customer
+description: >-
+  Delivers one version of a customer app to one environment: picks and checks
+  the version (kies-versie.sh), publishes it and waits for the outcome
+  (publiceer.sh). Both scripts come from this action, never from the commit
+  that is delivered. The calling workflow keeps the list of customers and one
+  GitHub Environment per customer; this repository is public and names none.
+
+inputs:
+  app-id:
+    description: Catalogue id of the app.
+    required: true
+  namespace:
+    description: Name of the environment, for messages.
+    required: true
+  eva-url:
+    description: The environment that gets the version. The same as test-url tries a delivery on our own installation.
+    required: true
+  publish-key:
+    description: A key of that environment with only `apps:publish`.
+    required: true
+  test-url:
+    description: The test installation, where the version must have passed.
+    default: https://dev.evolv2.ai
+  test-key:
+    description: A key of the test installation with only `apps:publish`.
+    required: true
+  switch:
+    description: The repo variable KLANT_UITROL. Only `aan` lets a delivery to a customer through.
+    default: ""
+  commit:
+    description: Commit on dev that passed on the test installation. Empty is what runs there now.
+    default: ""
+  terug:
+    description: "`true` delivers a version that is older than what runs there, on purpose."
+    default: "false"
+  opnieuw:
+    description: "`true` tries a version again that failed there before."
+    default: "false"
+
+outputs:
+  sha:
+    description: The delivered commit; empty when there was nothing to deliver.
+    value: ${{ steps.kies.outputs.sha }}
+  version:
+    description: The delivered version.
+    value: ${{ steps.kies.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Pick the version
+      id: kies
+      shell: bash
+      env:
+        APP_ID: ${{ inputs.app-id }}
+        NS: ${{ inputs.namespace }}
+        EVA_URL: ${{ inputs.eva-url }}
+        KLANT_KEY: ${{ inputs.publish-key }}
+        TEST_URL: ${{ inputs.test-url }}
+        TEST_KEY: ${{ inputs.test-key }}
+        GH_TOKEN: ${{ github.token }}
+        SWITCH: ${{ inputs.switch }}
+        COMMIT: ${{ inputs.commit }}
+        TERUG: ${{ inputs.terug }}
+        OPNIEUW: ${{ inputs.opnieuw }}
+        EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        ACTOR: ${{ github.actor }}
+      run: bash "$GITHUB_ACTION_PATH/kies-versie.sh"
+
+    - name: Read the delivered commit
+      if: steps.kies.outputs.sha != ''
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ steps.kies.outputs.sha }}
+        path: .naar-klant
+        fetch-depth: 30
+        persist-credentials: false
+
+    - name: Publish and wait for the outcome
+      id: publiceer
+      if: steps.kies.outputs.sha != ''
+      shell: bash
+      working-directory: .naar-klant
+      env:
+        APP_ID: ${{ inputs.app-id }}
+        EVA_URL: ${{ inputs.eva-url }}
+        PUBLISH_KEY: ${{ inputs.publish-key }}
+        VERSION: ${{ steps.kies.outputs.version }}
+        COMMIT_SHA: ${{ steps.kies.outputs.sha }}
+      run: bash "$GITHUB_ACTION_PATH/publiceer.sh"
+
+    # Display only, for whoever looks at the commit; nothing reads it back.
+    # Needs `statuses: write`; without it the delivery itself is not affected.
+    - name: Show the outcome on the commit
+      if: always() && steps.kies.outputs.sha != '' && steps.publiceer.outcome != 'skipped'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        NS: ${{ inputs.namespace }}
+        SHA: ${{ steps.kies.outputs.sha }}
+        VERSION: ${{ steps.kies.outputs.version }}
+        OUTCOME: ${{ steps.publiceer.outcome }}
+      run: |
+        if [ "$OUTCOME" = "success" ]; then
+          state=success; echo "## ${VERSION} live bij ${NS}" >> "$GITHUB_STEP_SUMMARY"
+        else
+          state=failure; echo "## ${VERSION} niet geleverd bij ${NS}: zie de log" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        jq -n --arg s "$state" --arg c "klant/${NS}" --arg d "${VERSION} @ ${NS}" '{state: $s, context: $c, description: $d}' \
+          | curl -sS -o /dev/null -X POST -H @<(printf 'Authorization: Bearer %s\n' "$GH_TOKEN") \
+              -H "Accept: application/vnd.github+json" --data-binary @- \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/statuses/${SHA}" || true

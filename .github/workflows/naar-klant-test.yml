@@ -1,0 +1,28 @@
+name: naar-klant test
+
+# Runs the scripts of naar-klant against a fake platform and a fake GitHub.
+# No key and no environment: nothing is delivered from this repository.
+
+on:
+  pull_request:
+    paths: ["naar-klant/**", ".github/workflows/naar-klant-test.yml"]
+  push:
+    branches: [main]
+    paths: ["naar-klant/**", ".github/workflows/naar-klant-test.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  naar-klant:
+    # hosted: public repo
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Tests of the scripts
+        run: node --test naar-klant/test.js
+      - name: Shell check
+        run: shellcheck naar-klant/*.sh
