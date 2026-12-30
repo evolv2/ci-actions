@@ -54,6 +54,63 @@ shallow checkout it fetches the history it needs.
     allow-dev: ${{ steps.target.outputs.namespace == 'dev' }}
 ```
 
+## naar-klant
+
+Delivers one version of a customer app to one environment, started by hand.
+The rules live here once instead of in every app: `kies-versie.sh` picks and
+checks the version, `publiceer.sh` publishes it and waits for the outcome.
+
+```yaml
+# .github/workflows/naar-klant.yml in the app, on workflow_dispatch only
+permissions:
+  contents: read
+  statuses: write     # shows the outcome on the commit; nothing reads it back
+concurrency: { group: naar-klant, cancel-in-progress: false }
+jobs:
+  naar-klant:
+    runs-on: ${{ vars.DEPLOY_RUNNER || 'leafcloud' }}
+    timeout-minutes: 30
+    environment: klant-<namespace>   # holds that customer's key
+    steps:
+      - uses: evolv2/ci-actions/naar-klant@<full-commit-sha>
+        with:
+          app-id: <app>
+          namespace: <namespace>
+          eva-url: https://<namespace>.evolv2.ai
+          publish-key: ${{ secrets.EVA_APP_PUBLISH_KEY }}
+          test-key: ${{ secrets.EVA_APP_PUBLISH_KEY_TEST }}
+          switch: ${{ vars.KLANT_UITROL }}
+          commit: ${{ inputs.commit }}
+          terug: ${{ inputs.terug }}
+          opnieuw: ${{ inputs.opnieuw }}
+```
+
+It delivers only when all of this holds; an answer it cannot read counts as no:
+
+- the commit is on the branch `dev` and its newest publish on the test
+  installation succeeded, asked of that installation and of git, never read
+  from a commit status (anyone with write access can set one);
+- it contains everything the customer runs now, or `terug` is set;
+- it did not fail at that customer before, or `opnieuw` is set;
+- `KLANT_UITROL` is `aan` (any other value, also unset, closes the customer)
+  and the workflow runs from the default branch.
+
+**Before a customer's key goes into its Environment**, limit that Environment
+to the default branch (Settings, Environments, Deployment branches). That is
+the boundary: whoever can push a branch can change the workflow there, and with
+it the check on the default branch in the script. Check it per app.
+
+Pin the action to the full sha of a commit on `main`, never a branch or tag.
+
+`eva-url` equal to `test-url` tries a delivery, or a way back, on our own
+installation; the last rule does not apply there.
+
+The delivered commit is only read (manifest, prompts, changelog). None of its
+scripts run, because the job holds the customer's key.
+
+An app the platform signs itself (image under `apps/`) needs an image digest
+with every publish. This action does not send one, so the platform refuses it.
+
 ## runs-on-guard
 
 Fails when a workflow runs on a GitHub-hosted runner without a reason. Every
