@@ -89,6 +89,8 @@ const goes = (r, sha, name = v) => {
   assert.equal(r.code, 0, r.log);
   assert.equal(r.sha, sha, r.log);
   assert.equal(r.version, name(sha));
+  // The release manager reads which version went where from this exact line.
+  assert.match(r.log, new RegExp(`^::notice::${name(sha).replaceAll(".", "\\.")} \\(${sha.slice(0, 7)}\\) goes to klant\\.$`, "m"));
 };
 const refused = (r, why) => {
   assert.equal(r.code, 1, r.log);

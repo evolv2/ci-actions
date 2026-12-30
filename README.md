@@ -95,6 +95,13 @@ It delivers only when all of this holds; an answer it cannot read counts as no:
 - `KLANT_UITROL` is `aan` (any other value, also unset, closes the customer)
   and the workflow runs from the default branch.
 
+**Before a customer's key goes into its Environment**, limit that Environment
+to the default branch (Settings, Environments, Deployment branches). That is
+the boundary: whoever can push a branch can change the workflow there, and with
+it the check on the default branch in the script. Check it per app.
+
+Pin the action to the full sha of a commit on `main`, never a branch or tag.
+
 `eva-url` equal to `test-url` tries a delivery, or a way back, on our own
 installation; the last rule does not apply there.
 
